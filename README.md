@@ -1,112 +1,327 @@
-# FASTLIO2 ROS2
-## 主要工作
-1. 重构[FASTLIO2](https://github.com/hku-mars/FAST_LIO) 适配ROS2
-2. 添加回环节点，基于位置先验+ICP进行回环检测，基于GTSAM进行位姿图优化
-3. 添加重定位节点，基于由粗到细两阶段ICP进行重定位
-4. 增加一致性地图优化，基于[BLAM](https://github.com/hku-mars/BALM) (小场景地图) 和[HBA](https://github.com/hku-mars/HBA) (大场景地图)
+# FASTLIO2_ROS2 导航功能开发计划
 
-## 环境依赖
-1. Ubuntu 22.04
-2. ROS2 Humble
+## 项目概述
 
-## 编译依赖
-```text
-pcl
-Eigen
-sophus
-gtsam
-livox_ros_driver2
+FASTLIO2_ROS2项目当前已完成SLAM建图功能，包含fast_lio激光惯性里程计和pgo位姿图优化模块。localizer模块已实现重定位功能，但尚未集成到实时导航流程中。本项目旨在开发完整的导航功能模块，实现基于实时地图的自主导航能力。
+
+## 现有系统分析
+
+### 当前模块功能
+
+#### 1. fastlio2模块
+- **功能**: 实时激光惯性里程计
+- **输入**: Livox激光雷达数据 + IMU数据
+- **输出**: 实时位姿估计(/fastlio2/lio_odom) + 点云数据(/fastlio2/body_cloud)
+- **技术**: FAST-LIO2算法，基于IESKF状态估计
+
+#### 2. pgo模块
+- **功能**: 位姿图优化与回环检测
+- **输入**: fastlio2输出的位姿和点云
+- **输出**: 优化后的全局地图和位姿
+- **技术**: GTSAM位姿图优化 + ICP回环检测
+
+#### 3. localizer模块
+- **功能**: 基于地图的重定位
+- **输入**: 当前点云 + 地图数据
+- **输出**: 相对于地图的精确位姿
+- **技术**: 两阶段ICP匹配（粗配准+精配准）
+
+#### 4. interface模块
+- **功能**: 模块间服务接口定义
+- **服务**: SaveMaps, Relocalize, RefineMap等
+
+## 导航模块整体架构设计
+
+### 1. 导航系统架构
+
+```
+┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
+│   导航规划模块    │◄──►│   局部避障模块    │◄──►│   运动控制模块    │
+│   (nav_planner)  │    │  (local_planner) │    │ (motion_control) │
+└─────────────────┘    └─────────────────┘    └─────────────────┘
+         │                       │                       │
+         ▼                       ▼                       ▼
+┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
+│   全局路径规划    │    │   实时避障规划    │    │   底层控制接口    │
+│   (global_planner)│    │  (obstacle_avoid)│    │ (control_interface)│
+└─────────────────┘    └─────────────────┘    └─────────────────┘
+         │                       │                       │
+         ▼                       ▼                       ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                   现有SLAM系统接口层                             │
+│   ┌─────────────┐  ┌─────────────┐  ┌─────────────┐            │
+│   │   fastlio2   │  │     pgo     │  │  localizer   │            │
+│   │ (实时定位)    │  │ (地图优化)   │  │  (重定位)    │            │
+│   └─────────────┘  └─────────────┘  └─────────────┘            │
+└─────────────────────────────────────────────────────────────────┘
 ```
 
-## 详细说明
-### 1.编译 LIVOX-SDK2
-```shell
-git clone https://github.com/Livox-SDK/Livox-SDK2.git
-cd ./Livox-SDK2/
-mkdir build
-cd build
-cmake .. && make -j
-sudo make install
+### 2. 导航模块划分
+
+#### 2.1 nav_planner (导航规划主模块)
+- **功能**: 导航任务调度和状态管理
+- **职责**: 
+  - 接收导航目标点
+  - 协调各子模块工作流程
+  - 处理导航状态机
+  - 异常处理和恢复
+
+#### 2.2 global_planner (全局路径规划)
+- **功能**: 基于全局地图的路径规划
+- **算法**: A*、Dijkstra、RRT*等
+- **输入**: 目标点 + 全局地图
+- **输出**: 全局路径序列
+
+#### 2.3 local_planner (局部路径规划)
+- **功能**: 实时局部路径规划和轨迹优化
+- **算法**: DWA、TEB等
+- **输入**: 全局路径 + 局部障碍物信息
+- **输出**: 局部轨迹和速度指令
+
+#### 2.4 motion_control (运动控制)
+- **功能**: 轨迹跟踪和运动控制
+- **算法**: PID、MPC等
+- **输出**: 控制指令(/cmd_vel)
+
+#### 2.5 obstacle_avoid (实时避障)
+- **功能**: 基于传感器数据的实时避障
+- **输入**: 激光雷达点云 + 局部地图
+- **输出**: 避障轨迹调整
+
+## 与现有系统的接口设计
+
+### 1. 数据流接口
+
+#### 1.1 定位数据接口
+```yaml
+# 输入接口
+- 主题: /fastlio2/lio_odom (nav_msgs/Odometry)
+  - 用途: 实时位姿输入
+  - 频率: 10-100Hz
+
+- 主题: /pgo/optimized_odom (nav_msgs/Odometry) 
+  - 用途: 优化后位姿(可选)
+  - 频率: 1-10Hz
 ```
 
-### 2.编译 livox_ros_driver2
-```shell
-mkdir -r ws_livox/src
-git clone https://github.com/Livox-SDK/livox_ros_driver2.git ws_livox/src/livox_ros_driver2
-cd ws_livox/src/livox_ros_driver2
-source /opt/ros/humble/setup.sh
-./build.sh humble
+#### 1.2 地图数据接口
+```yaml
+# 输入接口
+- 服务: /pgo/save_maps (interface/srv/SaveMaps)
+  - 用途: 获取当前地图数据
+  - 格式: PCD点云文件
+
+- 主题: /pgo/global_map (sensor_msgs/PointCloud2)
+  - 用途: 实时全局地图(可选)
+  - 频率: 0.1-1Hz
 ```
 
-### 3.编译 Sophus
-```shell
-git clone https://github.com/strasdat/Sophus.git
-cd Sophus
-git checkout 1.22.10
-mkdir build && cd build
-cmake .. -DSOPHUS_USE_BASIC_LOGGING=ON
-make
-sudo make install
+#### 1.3 重定位接口
+```yaml
+# 服务接口
+- 服务: /localizer/relocalize (interface/srv/Relocalize)
+  - 用途: 初始化定位或定位丢失恢复
+  - 输入: 初始位姿估计 + 地图路径
 ```
 
-**新的Sophus依赖fmt，可以在CMakeLists.txt中添加add_compile_definitions(SOPHUS_USE_BASIC_LOGGING)去除，否则会报错**
+### 2. 控制指令接口
 
-
-## 实例数据集
-```text
-链接: https://pan.baidu.com/s/1rTTUlVwxi1ZNo7ZmcpEZ7A?pwd=t6yb 提取码: t6yb 
---来自百度网盘超级会员v7的分享
+#### 2.1 输出控制接口
+```yaml
+# 输出接口
+- 主题: /cmd_vel (geometry_msgs/Twist)
+  - 用途: 运动控制指令
+  - 内容: 线速度 + 角速度
+  - 频率: 10-50Hz
 ```
 
-## 部分脚本
+## 与localizer模块的集成方案
 
-### 1.激光惯性里程计 
-```shell
-ros2 launch fastlio2 lio_launch.py
-ros2 bag play your_bag_file
-```
+### 1. 定位状态管理
 
-### 2.里程计加回环
-#### 启动回环节点
-```shell
-ros2 launch pgo pgo_launch.py
-ros2 bag play your_bag_file
-```
-#### 保存地图
-```shell
-ros2 service call /pgo/save_maps interface/srv/SaveMaps "{file_path: 'your_save_dir', save_patches: true}"
+#### 1.1 定位模式切换
+```cpp
+enum class LocalizationMode {
+    ONLINE_SLAM,     // 实时SLAM定位
+    RELOCALIZATION,  // 重定位模式
+    TRACKING         // 跟踪模式
+};
 ```
 
-### 3.里程计加重定位
-#### 启动重定位节点
-```shell
-ros2 launch localizer localizer_launch.py
-ros2 bag play your_bag_file // 可选
-```
-#### 设置重定位初始值
-```shell
-ros2 service call /localizer/relocalize interface/srv/Relocalize "{"pcd_path": "your_map.pcd", "x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0, "pitch": 0.0, "roll": 0.0}"
-```
-#### 检查重定位结果
-```shell
-ros2 service call /localizer/relocalize_check interface/srv/IsValid "{"code": 0}"
+#### 1.2 定位质量评估
+- **指标**: 协方差大小、匹配得分、连续性
+- **阈值**: 根据应用场景动态调整
+- **策略**: 质量下降时触发重定位
+
+### 2. 重定位触发机制
+
+#### 2.1 触发条件
+```cpp
+struct RelocalizationTrigger {
+    double position_covariance_threshold = 0.5;  // 位置协方差阈值
+    double orientation_covariance_threshold = 0.3; // 姿态协方差阈值
+    int consecutive_low_quality_frames = 10;     // 连续低质量帧数
+    double max_position_drift = 2.0;            // 最大位置漂移
+};
 ```
 
-### 4.一致性地图优化
-#### 启动一致性地图优化节点
-```shell
-ros2 launch hba hba_launch.py
-```
-#### 调用优化服务
-```shell
-ros2 service call /hba/refine_map interface/srv/RefineMap "{"maps_path": "your maps directory"}"
-```
-**如果需要调用优化服务，保存地图时需要设置save_patches为true**
+#### 2.2 重定位流程
+1. 暂停导航控制
+2. 调用localizer重定位服务
+3. 验证重定位结果
+4. 恢复导航控制
 
-## 特别感谢
-1. [FASTLIO2](https://github.com/hku-mars/FAST_LIO)
-2. [BLAM](https://github.com/hku-mars/BALM)
-3. [HBA](https://github.com/hku-mars/HBA)
-## 性能相关的问题
-该代码主要使用timerCB作为频率触发主函数，由于ROS2中的timer、subscriber以及service的回调实际上运行在同一个线程上，在电脑性能不是好的时候，会出现调用阻塞的情况，建议使用线程并发的方式将耗时的回调独立出来(如timerCB)来提升性能
+## 关键技术难点与解决方案
 
+### 1. 实时性与计算效率
+
+#### 难点
+- 导航算法需要高实时性(10-50Hz)
+- 大规模地图下的路径规划计算量大
+
+#### 解决方案
+- **分层规划策略**: 全局规划(低频) + 局部规划(高频)
+- **地图多分辨率**: 粗分辨率用于全局规划，细分辨率用于局部避障
+- **算法优化**: 使用增量式规划算法，避免重复计算
+
+### 2. 定位精度与稳定性
+
+#### 难点
+- SLAM系统存在累积误差
+- 动态环境下的定位稳定性
+
+#### 解决方案
+- **多传感器融合**: 结合视觉、GPS等辅助传感器
+- **自适应定位策略**: 根据环境复杂度调整定位参数
+- **异常检测与恢复**: 实时监测定位质量，及时触发重定位
+
+### 3. 动态障碍物处理
+
+#### 难点
+- 实时检测和预测动态障碍物
+- 动态环境下的路径重规划
+
+#### 解决方案
+- **时序障碍物跟踪**: 基于多帧数据的障碍物运动预测
+- **安全走廊规划**: 在全局路径周围生成安全区域
+- **行为预测模型**: 预测动态障碍物的运动意图
+
+### 4. 系统集成与调试
+
+#### 难点
+- 多个模块的协同工作
+- 参数调优和性能优化
+
+#### 解决方案
+- **模块化设计**: 清晰的接口定义和模块边界
+- **配置管理系统**: 统一的参数配置和版本管理
+- **仿真测试平台**: 基于Gazebo的完整仿真环境
+
+## 开发阶段规划
+
+### 阶段一: 基础框架搭建 (2-3周)
+1. 创建nav模块的ROS2包结构
+2. 实现基本的导航状态机
+3. 完成与现有系统的接口对接
+4. 基础的运动控制功能
+
+### 阶段二: 路径规划算法实现 (3-4周)
+1. 全局路径规划算法(A*, RRT*等)
+2. 局部路径规划算法(DWA, TEB等)
+3. 路径平滑和优化
+4. 多分辨率地图支持
+
+### 阶段三: 避障与安全机制 (2-3周)
+1. 实时避障算法
+2. 安全停止机制
+3. 紧急避障策略
+4. 动态障碍物处理
+
+### 阶段四: 系统集成与优化 (2-3周)
+1. 与localizer模块的深度集成
+2. 定位质量评估和重定位机制
+3. 性能优化和参数调优
+4. 异常处理和恢复机制
+
+### 阶段五: 测试验证 (2周)
+1. 单元测试和集成测试
+2. 仿真环境测试
+3. 实车测试和性能评估
+
+## 测试计划与验收标准
+
+### 1. 单元测试
+
+#### 1.1 路径规划算法测试
+- **测试内容**: A*, DWA等算法的正确性
+- **验收标准**: 在各种地图场景下都能找到可行路径
+- **测试用例**: 简单环境、复杂迷宫、动态障碍物等
+
+#### 1.2 控制算法测试
+- **测试内容**: 轨迹跟踪精度和稳定性
+- **验收标准**: 跟踪误差小于设定阈值
+- **测试指标**: 最大误差、平均误差、收敛时间
+
+### 2. 集成测试
+
+#### 2.1 模块间接口测试
+- **测试内容**: 各模块间的数据流和控制流
+- **验收标准**: 数据正确传递，时序符合要求
+- **测试场景**: 正常流程、异常处理、边界条件
+
+#### 2.2 端到端功能测试
+- **测试内容**: 完整的导航流程
+- **验收标准**: 能够完成指定路径的自主导航
+- **性能指标**: 成功率、完成时间、路径质量
+
+### 3. 系统测试
+
+#### 3.1 仿真环境测试
+- **测试平台**: Gazebo仿真环境
+- **测试场景**: 
+  - 静态环境导航
+  - 动态障碍物避让
+  - 狭窄通道通过
+  - 定位丢失恢复
+- **验收标准**: 在各种场景下都能安全完成导航任务
+
+#### 3.2 实车测试
+- **测试环境**: 真实室内外环境
+- **测试内容**: 
+  - 定位精度验证
+  - 控制稳定性测试
+  - 长期运行可靠性
+- **验收标准**: 满足实际应用需求
+
+### 4. 性能指标
+
+#### 4.1 实时性指标
+- 规划频率: ≥10Hz
+- 控制频率: ≥20Hz
+- 端到端延迟: <100ms
+
+#### 4.2 精度指标
+- 路径跟踪误差: <0.1m
+- 最终定位误差: <0.05m
+- 避障安全距离: >0.3m
+
+#### 4.3 可靠性指标
+- 导航成功率: >95%
+- 平均无故障时间: >8小时
+- 重定位成功率: >90%
+
+## 部署与维护计划
+
+### 1. 部署方案
+1. **容器化部署**: 使用Docker容器打包整个系统
+2. **配置管理**: 版本化的配置文件管理
+3. **监控系统**: 实时系统状态监控和日志记录
+
+### 2. 维护策略
+1. **定期更新**: 算法优化和bug修复
+2. **性能监控**: 长期运行性能数据收集
+3. **用户反馈**: 根据实际使用情况持续改进
+
+## 总结
+
+本导航功能开发计划基于FASTLIO2_ROS2项目的现有基础，充分利用了已实现的SLAM建图和重定位能力。通过模块化的架构设计和分阶段的开发策略，确保导航功能的可靠性、实时性和可扩展性。开发过程中将重点关注系统集成、性能优化和实际应用验证，最终实现一个完整的自主导航解决方案。
